@@ -3,23 +3,106 @@
 ## 从通知到文件
 
 ```mermaid
-flowchart TD
-    BLE[BLE Notify] --> RPC[GH3036 / GH3300 RPC]
-    BLE --> ITLVC[GH3220 ITLVC]
-    RPC --> Frames[GhFuncFrame]
-    ITLVC --> Frames
-    Frames --> Map[RecordingColumns 提取实际字段]
-    Frames --> UI[ghFrameFlow 界面和工厂采集]
-    Map --> Queue[当前会话每模式一个有界队列]
-    Queue --> Mode[ModeRecorder 按设备判定边界]
-    Mode --> Server[逐设备逐段 Server CSV]
-    Mode --> Records[按秒聚合 Records CSV]
-    Server --> Upload[关闭后提交 CsvUploadManager]
+---
+config:
+  layout: dagre
+  flowchart:
+    curve: basis
+---
+flowchart LR
+    A["BLE 通知"] --> B["RPC 或 ITLVC 解码"] --> C["GhFuncFrame"]
+    C --> D["录制队列"] --> E["Server / Records"]
+    C --> F["ghFrameFlow"] --> G["界面与工厂采集"]
 ```
 
 - GH3036 和 GH3300 的 RPC 数据经 FrameParser、RpcCore、G 命令回调和对应帧解码器解析。长度不足以容纳 Key 或索引时立即报错并重新寻找帧头。每次解码 G 负载时重置差分状态。GH3036 同一包内出现跳号或切换功能时，停止沿用旧算法、标志和 AGC 的缺省值。
 - GH3220 每条连接持有独立桥和差分解码器。Gh3220ProtocolClient 按上报顺序把已解码帧送给连接层，保留原有订阅接口。0x0B 包逐帧投递一次。发生校验失败、超时或长度异常时，先失效差分基准再处理后面的帧。
 - BleConnectionManager 在 UI 的 tryEmit 之前提交录制。UI 仍有自己的去重和显示缓存，UI 丢帧不再直接影响 CSV。GH3036 有设备时间时保留该值，GH3220、GH3300 及缺少有效时间的帧使用手机毫秒时间，不能当作精确采样时钟。
+
+## 当前录制优化一览
+
+下面四张图依次说明一帧数据能否解码、能否入队、是否需要切段，以及最终写入哪些文件。
+
+### 1. 协议异常后，哪些帧可以继续用
+
+```mermaid
+---
+config:
+  layout: dagre
+  flowchart:
+    curve: basis
+---
+flowchart LR
+    A{"解码时遇到什么情况？"} -->|RPC 长度不足| B["丢弃坏帧"] --> C["重新寻找帧头"]
+    A -->|GH3220 基准失效| E["拒绝差分包"] --> F["等绝对值包恢复"]
+    A -->|GH3300 缺时间| H["用手机毫秒时间"] --> I["继续按秒汇总"]
+    classDef hold fill:#fff1d6,stroke:#b7791f,color:#693b08
+    class E,F hold
+```
+
+同一条 BLE 通知里可能同时有坏帧和好帧。接收层按顺序报告错误，避免后续差分帧继续使用旧基准。丢失的样本无法从后续帧补回。
+
+### 2. 断连或重开录制，旧帧能否入队
+
+```mermaid
+---
+config:
+  layout: dagre
+  flowchart:
+    curve: basis
+---
+flowchart LR
+    A["转换前记住会话和连接"] --> B{"转换后仍有效？"}
+    B -->|是| C["附上金标快照"] --> D["按模式入队"]
+    B -->|否| E["丢弃过期帧"] --> F["新段不继承旧值"]
+    classDef drop fill:#fce8e6,stroke:#c05046,color:#792823
+    class E drop
+```
+
+例如，断连前最后一条有效心率为 **73**，转换中的 **99** 遇到断连，重连首帧又缺少心率。旧文件保留 **73**，新文件首行写 **0**，不会把 **99** 当作新一轮的测量值。
+
+### 3. 测试首帧丢失，是否另存文件
+
+```mermaid
+---
+config:
+  layout: dagre
+  flowchart:
+    curve: basis
+---
+flowchart LR
+    A{"测试边界判断"} -->|新测试标记或帧号回退| B["清除主从补值缓存"] --> C["当前设备另存新段"]
+    A -->|仅向前跳号| E["清当前设备缓存并告警"] --> F["继续写原文件"]
+    A -->|GH3220 正常回绕| H["保留连续数据"] --> F
+    classDef split fill:#e0edff,stroke:#4779b4,color:#153d71
+    classDef hold fill:#fff1d6,stroke:#b7791f,color:#693b08
+    class C split
+    class E hold
+```
+
+GH3220 从 **255 → 0** 且无新测试标记时，按正常回绕处理。如果上一轮停在 **86**，下一轮的 **0、1** 都丢了，收到 **2** 时会按疑似新测试切段并告警。若丢包后帧号刚好连续且没有其他错误信号，应用无法识别换轮。要可靠区分这种情况，需要设备每帧携带测试 ID。
+
+### 4. 同一帧如何写入两类 CSV
+
+```mermaid
+---
+config:
+  layout: dagre
+  flowchart:
+    curve: basis
+---
+flowchart LR
+    A["有效帧与参考值快照"] --> B["按设备逐帧写入"] --> C["Server CSV"]
+    A --> D["按秒合并主从结果"] --> E["Records CSV"]
+    C --> F["停止时提交上传"]
+    E --> G["写出尾行并关闭"]
+    classDef file fill:#dff4e9,stroke:#318467,color:#174b39
+    class C,E file
+```
+
+同名文件加序号，已有内容保留。停止录制时先关闭入队入口，再排空队列、写出尾行并关闭文件。只有 Server 分段进入上传流程，上传结果仍受文件大小、网络和登录状态影响。
+
+> **验证范围**　自动化测试已覆盖短帧恢复、差分基准失效、断连、跨段补值、文件重名和尾行保存。真机长时间采集、实际无线丢包和服务器收件仍待验证。
 
 ## 会话与并发
 
