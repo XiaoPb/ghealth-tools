@@ -2,6 +2,7 @@ package com.ghealth.tools.ble.connection
 
 import com.ghealth.tools.ble.gh3220.Gh3220Layout
 import com.ghealth.tools.ble.gh3220.Gh3220ProtocolClient
+import com.ghealth.tools.ble.gh3220.rawdata.Gh3220RawDataFrame
 import com.ghealth.tools.ble.gh3220.rawdata.RawDataDecoder
 import com.ghealth.tools.ble.gh3220.rawdata.SamplingConfig
 import com.ghealth.tools.ble.itlvc.codec.ItlvcFrameCodec
@@ -30,9 +31,13 @@ class Gh3220ItlvcBridge(
     private val transport = NotifyTransport(notifyFlow, writer, mtu)
 
     /** 启动接收协程并注册上报处理器；重复调用安全（ItlvcSession.attach 先 detach，client.attach 幂等）。 */
-    fun attach(scope: CoroutineScope) {
+    fun attach(
+        scope: CoroutineScope,
+        onSample: (Gh3220RawDataFrame) -> Unit = {},
+        onRawError: () -> Unit = {}
+    ) {
+        client.attach(onSample, onRawError)
         session.attach(transport, scope)
-        client.attach()
     }
 
     fun detach() {

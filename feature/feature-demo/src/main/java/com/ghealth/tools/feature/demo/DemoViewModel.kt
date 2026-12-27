@@ -8,10 +8,8 @@ import com.ghealth.tools.ble.connection.BleConnectionManager
 import com.ghealth.tools.ble.connection.ConnectedDevice
 import com.ghealth.tools.ble.connection.DeviceRole
 import com.ghealth.tools.ble.connection.FirmwareVersionHolder
-import com.ghealth.tools.ble.connection.Gh3220FrameAdapter
-import com.ghealth.tools.ble.protocol.gh3036.AgcPhysicalCodec
+import com.ghealth.tools.ble.connection.toFunctionMode
 import com.ghealth.tools.ble.protocol.gh3036.GhFuncFrame
-import com.ghealth.tools.ble.protocol.gh3036.GhFuncId
 import com.ghealth.tools.core.datastore.BlePreferences
 import com.ghealth.tools.core.model.ConnectionState
 import com.ghealth.tools.core.model.DeviceType
@@ -19,11 +17,11 @@ import com.ghealth.tools.core.model.FunctionMode
 import com.ghealth.tools.core.model.TestConfig
 import com.ghealth.tools.core.model.TestScenario
 import com.ghealth.tools.core.storage.RecordingManager
-import com.ghealth.tools.core.storage.DeviceRole as StorageDeviceRole
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -140,6 +138,7 @@ class DemoViewModel @Inject constructor(
     private val connectionManager: BleConnectionManager,
     private val recordingManager: RecordingManager,
     private val blePreferences: BlePreferences,
+    private val userPreferences: com.ghealth.tools.core.datastore.UserPreferences,
     private val firmwareVersionHolder: FirmwareVersionHolder,
     @Named("app_version") private val appVersion: String
 ) : ViewModel() {
@@ -160,12 +159,11 @@ class DemoViewModel @Inject constructor(
         }
     }
 
+    val recordingWarning = recordingManager.warning
     private val buffers = FunctionDataBuffers(BUFFER_CAPACITY)
     private val frameDeduper = FrameDeduper()
     private var lastDevicesSnapshot: Map<String, ConnectedDevice> = emptyMap()
     private var autoRecordingStopped = false
-    private val lastColumnValues = mutableMapOf<FunctionMode, MutableMap<String, Any?>>()
-    private val algoNonZeroSeen = mutableMapOf<String, Boolean>()
     private val lastAlgoResultsByRole = mutableMapOf<FunctionMode, MutableMap<DeviceRole, AlgorithmResult>>()
     // ADT IDLE 回退：按 role 记录上一次非 IDLE 的 wearEvent，用于 IDLE 帧显示补偿
     private val lastNonIdleWearByRole = mutableMapOf<DeviceRole, Int>()
@@ -195,7 +193,12 @@ class DemoViewModel @Inject constructor(
         }
         viewModelScope.launch {
             recordingManager.isSessionActive.collect { active ->
-                if (active) resetAllData()
+                if (active) {
+                    resetAllData()
+                    _uiState.update { state ->
+                        state.copy(manualCompareDevices = state.manualCompareDevices.map { it.copy(spo2 = null) })
+                    }
+                }
                 _uiState.update { it.copy(isRecording = active) }
             }
         }
@@ -254,8 +257,6 @@ class DemoViewModel @Inject constructor(
         _uiState.update { it.clearReceivedData() }
         buffers.clear()
         frameDeduper.clear()
-        lastColumnValues.clear()
-        algoNonZeroSeen.clear()
         lastAlgoResultsByRole.clear()
         lastNonIdleWearByRole.clear()
         lastNonUnknownDetByRole.clear()
@@ -375,10 +376,7 @@ class DemoViewModel @Inject constructor(
             })
         }
         // Rebuild SPO2 buffer with re-indexed values
-        val spo2s = _uiState.value.manualCompareDevices
-            .mapIndexedNotNull { i, d -> d.spo2?.let { i to it } }
-            .toMap()
-        recordingManager.updateAllCompareSpo2(spo2s)
+        recordingManager.removeCompareSpo2(index)
     }
 
     private fun onFrameReceived(deviceAddress: String, frame: GhFuncFrame) {
@@ -434,21 +432,6 @@ class DemoViewModel @Inject constructor(
                 )
             }
         }
-
-        if (recordingManager.isSessionActive.value) {
-            val role = when (devicesSnapshot[deviceAddress]?.role) {
-                DeviceRole.MASTER -> StorageDeviceRole.MASTER
-                DeviceRole.SLAVE -> StorageDeviceRole.SLAVE
-                DeviceRole.COMPARE -> StorageDeviceRole.COMPARE
-                null -> StorageDeviceRole.MASTER
-            }
-            val chipType = _uiState.value.chipType
-            val sessionChip = recordingManager.activeSessionChip
-            if (sessionChip != null && sessionChip != chipType.chipName) {
-                Log.w("DemoViewModel", "CSV chip mismatch: frame mapped as ${chipType.chipName} but session rule is $sessionChip (columns may be dropped/misaligned)")
-            }
-            recordingManager.writeFrame(deviceAddress, funcMode.name, frame.toColumnMap(funcMode, chipType), role)
-        }
     }
 
     /**
@@ -483,97 +466,10 @@ class DemoViewModel @Inject constructor(
         }
     }
 
-    private fun GhFuncFrame.toColumnMap(funcMode: FunctionMode, chipType: DeviceType): Map<String, Any?> {
-        val map = mutableMapOf<String, Any?>()
-        val cache = lastColumnValues.getOrPut(funcMode) { mutableMapOf() }
-        map["TimeStamp"] = timestamp
-        map["FRAME_ID"] = frameCnt
-
-        putCached(map, cache, "ACCX", gsData.getOrNull(0)?.takeIf { gsData.size > 0 })
-        putCached(map, cache, "ACCY", gsData.getOrNull(1)?.takeIf { gsData.size > 1 })
-        putCached(map, cache, "ACCZ", gsData.getOrNull(2)?.takeIf { gsData.size > 2 })
-
-        when (chipType) {
-            DeviceType.GH3036 -> {
-                fillRangeCached(map, cache, "Ipd", 0, 31, phyValue)
-                fillRangeCached(map, cache, "FLAG", 0, 7, flags)
-                fillRangeCached(map, cache, "REF_RESULT", 0, 15, null)
-                fillRangeCached(map, cache, "ALGO_RESULT", 0, 15, algoData)
-                fillRangeCached(map, cache, "Rawdata", 0, 31, rawdata)
-                // AGC_INFO_CH / LED_INFO_CH: 仅 GH3036，列值按物理量位域重新打包
-                //   AGC_INFO_CH = gain|bg_cancel_level|dc_cancel_level|dc_cancel_code|led_current_sum
-                //   LED_INFO_CH = led_current_drv0|led_current_drv1（均 0.1mA）
-                //   详见 AgcPhysicalCodec 与 .claude/csv_rules/gh3036.yaml
-                val (packedAgcInfo, packedLedInfo) = AgcPhysicalCodec.encodeColumns(agcInfo, agcInfoHigh)
-                fillRangeCached(map, cache, "AGC_INFO_CH", 0, 31, packedAgcInfo)
-                fillRangeCached(map, cache, "LED_INFO_CH", 0, 31, packedLedInfo)
-                putCached(map, cache, "GYRO_X", null)
-                putCached(map, cache, "GYRO_Y", null)
-                putCached(map, cache, "GYRO_Z", null)
-            }
-            DeviceType.GH3220, DeviceType.GH3300 -> {
-                // GH3220 分段：结果段 flag2 bit1(0x02)=首帧（frameCnt==0），即一次新测试开始；
-                // RecordingManager 据此轮转 server CSV（NEW_TEST=true），不再按 FRAME_ID==0
-                // （8 位帧计数每 256 帧自然回绕会误轮转）。
-                map["NEW_TEST"] = Gh3220FrameAdapter.isNewTestFrame(this)
-                fillRangeCached(map, cache, "CH", 0, 31, rawdata)
-                fillRangeCached(map, cache, "FLAG", 0, 7, flags)
-                fillRangeCached(map, cache, "REF_RESULT", 0, 15, null)
-                fillRangeCached(map, cache, "ALGO_RESULT", 0, 15, algoData)
-                fillRangeCached(map, cache, "AGC_INFO_CH", 0, 31, agcInfo)
-                fillRangeCached(map, cache, "AMB_CH", 0, 15, phyValue)
-                putCached(map, cache, "GYRO_X", gyro.getOrNull(0))
-                putCached(map, cache, "GYRO_Y", gyro.getOrNull(1))
-                putCached(map, cache, "GYRO_Z", gyro.getOrNull(2))
-                // CH16-31 is a literal column name (not expanded)
-                putCached(map, cache, "CH16-31", null)
-                fillRangeCached(map, cache, "CAP_CH", 0, 3, null)
-                fillRangeCached(map, cache, "TEMP_CH", 0, 3, null)
-            }
-        }
-        return map
-    }
-
-    private fun putCached(map: MutableMap<String, Any?>, cache: MutableMap<String, Any?>, key: String, value: Any?) {
-        val effective = value ?: cache[key] ?: 0
-        map[key] = effective
-        cache[key] = effective
-    }
-
-    private fun fillRangeCached(
-        map: MutableMap<String, Any?>, cache: MutableMap<String, Any?>,
-        prefix: String, start: Int, end: Int, array: IntArray?
-    ) {
-        val isAlgoField = prefix == "ALGO_RESULT"
-        for (i in start..end) {
-            val key = "$prefix$i"
-            val value = if (array != null && i < array.size) array[i] else null
-            val effective = if (isAlgoField && value != null) {
-                if (value != 0) {
-                    algoNonZeroSeen[key] = true
-                    value
-                } else if (algoNonZeroSeen[key] == true) {
-                    cache[key] ?: 0
-                } else {
-                    0
-                }
-            } else {
-                value ?: cache[key] ?: 0
-            }
-            map[key] = effective
-            cache[key] = effective
-        }
-    }
-
     private fun onHeartRateResultsChanged(hrMap: Map<Int, Int>) {
         // Offset compare device keys: 0→2, 1→3, etc. to leave room for Master(0) and Slave(1)
         val displayMap = hrMap.mapKeys { it.key + 2 }
         _uiState.update { it.copy(compareHrResults = displayMap) }
-        if (recordingManager.isSessionActive.value) {
-            for ((index, hr) in hrMap) {
-                recordingManager.updateCompareHr(index, hr)
-            }
-        }
     }
 
 
@@ -595,7 +491,6 @@ class DemoViewModel @Inject constructor(
     fun confirmRestartRecording(config: TestConfig) {
         connectionManager.setTestConfig(config)
         autoRecordingStopped = false
-        connectionManager.resetFrameDecoders()
         val devices = connectionManager.devices.value
         val masterDevice = devices.values.find {
             it.role == DeviceRole.MASTER && it.state == com.ghealth.tools.core.model.ConnectionState.CONNECTED
@@ -606,20 +501,27 @@ class DemoViewModel @Inject constructor(
         if (masterDevice != null) {
             val sessionChip = masterDevice.deviceType?.chipName ?: _uiState.value.chipType.chipName
             Log.i("DemoViewModel", "Recording session started from demo page: chip=$sessionChip (masterDevice.deviceType=${masterDevice.deviceType}, uiState.chipType=${_uiState.value.chipType.chipName})")
-            recordingManager.startSession(
-                config = config,
-                chip = sessionChip,
-                masterDeviceName = masterDevice.name ?: "Unknown",
-                masterDeviceAddress = masterDevice.address,
-                slaveDevices = slaveDevices.associate { it.address to (it.name ?: "Unknown") },
-                compareDeviceNames = connectionManager.connectedCompareDevicesInIndexOrder().map { it.name ?: it.address },
-                compareDeviceAddresses = connectionManager.connectedCompareDevicesInIndexOrder().map { it.address },
-                sdkVersion = firmwareVersionHolder.state.value.sdkVersion,
-                hrVersion = firmwareVersionHolder.state.value.hrVersion,
-                spo2Version = firmwareVersionHolder.state.value.spo2Version,
-                nadtVersion = firmwareVersionHolder.state.value.nadtVersion,
-                hrvVersion = firmwareVersionHolder.state.value.hrvVersion
-            )
+            viewModelScope.launch {
+                val compares = connectionManager.connectedCompareDevicesInIndexOrder()
+                recordingManager.startSession(
+                    beforeStart = connectionManager::resetFrameDecoders,
+                    projectId = userPreferences.selectedProjectId.first() ?: 0,
+                    projectName = userPreferences.selectedProjectName.first().orEmpty(),
+                    username = userPreferences.userInfo.first().username,
+                    config = config,
+                    chip = sessionChip,
+                    masterDeviceName = masterDevice.name ?: "Unknown",
+                    masterDeviceAddress = masterDevice.address,
+                    slaveDevices = slaveDevices.associate { it.address to (it.name ?: "Unknown") },
+                    compareDeviceNames = compares.map { it.name ?: it.address },
+                    compareDeviceAddresses = compares.map { it.address },
+                    sdkVersion = firmwareVersionHolder.state.value.sdkVersion,
+                    hrVersion = firmwareVersionHolder.state.value.hrVersion,
+                    spo2Version = firmwareVersionHolder.state.value.spo2Version,
+                    nadtVersion = firmwareVersionHolder.state.value.nadtVersion,
+                    hrvVersion = firmwareVersionHolder.state.value.hrvVersion
+                )
+            }
         }
         _uiState.update { it.copy(showRestartConfigDialog = false) }
     }
@@ -635,30 +537,6 @@ class DemoViewModel @Inject constructor(
             DeviceType.GH3036 -> "Ipd0" to "Ipd1"
             DeviceType.GH3220, DeviceType.GH3300 -> "CH0" to "CH1"
         }
-    }
-
-    private fun GhFuncId.toFunctionMode(): FunctionMode? = when (this) {
-        GhFuncId.ADT -> FunctionMode.ADT
-        GhFuncId.HR -> FunctionMode.HR
-        GhFuncId.HRV -> FunctionMode.HRV
-        GhFuncId.SPO2 -> FunctionMode.SPO2
-        GhFuncId.NADT_GREEN -> FunctionMode.NADT_GREEN
-        GhFuncId.NADT_IR -> FunctionMode.NADT_IR
-        GhFuncId.TEST1 -> FunctionMode.TEST1
-        GhFuncId.TEST2 -> FunctionMode.TEST2
-        GhFuncId.EVK -> FunctionMode.EVK
-        GhFuncId.ECG -> FunctionMode.ECG
-        GhFuncId.GSR -> FunctionMode.GSR
-        GhFuncId.BIA -> FunctionMode.BIA
-        GhFuncId.HSM -> FunctionMode.HSM
-        GhFuncId.FPBP -> FunctionMode.FPBP
-        GhFuncId.PWA -> FunctionMode.PWA
-        GhFuncId.PWTT -> FunctionMode.PWTT
-        GhFuncId.BT -> FunctionMode.BT
-        GhFuncId.RESP -> FunctionMode.RESP
-        GhFuncId.AF -> FunctionMode.AF
-        GhFuncId.LEAD -> FunctionMode.LEAD
-        else -> null
     }
 }
 

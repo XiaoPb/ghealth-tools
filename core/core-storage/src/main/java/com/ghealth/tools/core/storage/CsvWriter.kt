@@ -5,64 +5,59 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
-import java.io.IOException
+import java.io.FileOutputStream
 
 class CsvWriter(
     private val file: File,
     private val rule: CsvRule,
     private val infoJson: String = ""
 ) {
+    var outputFile: File = file
+        private set
     private var writer: BufferedWriter? = null
     private var rowCount = 0
+    private var lastFlush = 0L
 
     suspend fun open() = withContext(Dispatchers.IO) {
+        check(writer == null)
         file.parentFile?.mkdirs()
-        writer = BufferedWriter(FileWriter(file))
-        if (infoJson.isNotEmpty()) {
-            writer?.write(
-                infoJson
-                    .replace("\r\n", "\\n")
-                    .replace("\r", "\\n")
-                    .replace("\n", "\\n")
-            )
-            writer?.newLine()
+        var candidate = file
+        var suffix = 0
+        while ((candidate.name.startsWith("extra_") &&
+                File(candidate.parent, candidate.name.replaceFirst("extra_", "uploaded_")).exists()) ||
+            !candidate.createNewFile()
+        ) {
+            candidate = File(file.parentFile, "${file.nameWithoutExtension}_${++suffix}.${file.extension}")
         }
-        writer?.write(rule.columns.joinToString(rule.delimiter))
-        writer?.newLine()
-        rowCount = 0
-        Timber.d("CsvWriter opened: ${file.absolutePath}")
+        outputFile = candidate
+        val stream = FileOutputStream(candidate).bufferedWriter(Charsets.UTF_8)
+        try {
+            if (infoJson.isNotEmpty()) {
+                stream.write(infoJson.replace(Regex("\\r\\n?|\\n"), Regex.escapeReplacement("\\n")))
+                stream.newLine()
+            }
+            stream.write(rule.columns.joinToString(rule.delimiter))
+            stream.newLine()
+            rowCount = 0
+            lastFlush = System.nanoTime()
+            writer = stream
+        } catch (e: Exception) {
+            stream.close()
+            throw e
+        }
     }
 
-    suspend fun writeRow(values: Map<String, Any?>) = withContext(Dispatchers.IO) {
-        val w = writer ?: return@withContext
-        val line = rule.columns.joinToString(rule.delimiter) { col ->
-            values[col]?.toString() ?: ""
-        }
-        try {
-            w.write(line)
-            w.newLine()
-            rowCount++
-            if (rowCount % 100 == 0) {
-                w.flush()
-            }
-        } catch (e: IOException) {
-            Timber.e(e, "CsvWriter writeRow failed")
-        }
-    }
+    suspend fun writeRow(values: Map<String, Any?>) =
+        writeRawRow(rule.columns.map { values[it] })
 
     suspend fun writeRawRow(values: List<Any?>) = withContext(Dispatchers.IO) {
-        val w = writer ?: return@withContext
-        val line = values.joinToString(rule.delimiter) { it?.toString() ?: "" }
-        try {
-            w.write(line)
-            w.newLine()
-            rowCount++
-            if (rowCount % 100 == 0) {
-                w.flush()
-            }
-        } catch (e: IOException) {
-            Timber.e(e, "CsvWriter writeRawRow failed")
+        val stream = checkNotNull(writer) { "CSV is closed" }
+        stream.write(values.joinToString(rule.delimiter) { it?.toString().orEmpty() })
+        stream.newLine()
+        val now = System.nanoTime()
+        if (++rowCount % 100 == 0 || now - lastFlush >= 1_000_000_000L) {
+            stream.flush()
+            lastFlush = now
         }
     }
 
@@ -71,16 +66,11 @@ class CsvWriter(
     }
 
     suspend fun close() = withContext(Dispatchers.IO) {
-        try {
-            writer?.flush()
-            writer?.close()
-        } catch (e: IOException) {
-            Timber.e(e, "CsvWriter close failed")
-        }
+        val stream = writer
         writer = null
-        Timber.d("CsvWriter closed: ${file.absolutePath}, rows=$rowCount")
+        stream?.close()
+        Timber.d("CsvWriter closed: ${outputFile.absolutePath}, rows=$rowCount")
     }
 
     val isOpen: Boolean get() = writer != null
-    val outputFile: File get() = file
 }

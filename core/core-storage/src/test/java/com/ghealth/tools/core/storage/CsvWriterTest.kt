@@ -29,4 +29,15 @@ class CsvWriterTest {
             file.readLines()
         )
     }
+
+    @Test
+    fun `opening a second segment never truncates an existing file`() = runTest {
+        val file = File(baseDir, "segment.csv").apply { writeText("old") }
+        val writer = CsvWriter(file, CsvRule(chip = "test", columns = listOf("value")))
+        writer.open()
+        writer.writeRow(mapOf("value" to 42))
+        writer.close()
+        assertEquals("old", file.readText())
+        assertEquals(listOf("value", "42"), writer.outputFile.readLines())
+    }
 }

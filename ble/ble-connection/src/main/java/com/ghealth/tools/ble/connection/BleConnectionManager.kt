@@ -5,7 +5,6 @@ package com.ghealth.tools.ble.connection
 import com.ghealth.tools.ble.protocol.rpccore.GHealthExecutor
 import com.ghealth.tools.ble.protocol.rpccore.ParseResult
 import com.ghealth.tools.ble.protocol.rpccore.Unpackage
-import com.ghealth.tools.ble.protocol.gh3036.AgcPhysicalCodec
 import com.ghealth.tools.ble.protocol.gh3036.Gh3036CommandMeta
 import com.ghealth.tools.ble.protocol.gh3036.Gh3036Executor
 import com.ghealth.tools.ble.protocol.gh3036.GhFuncFrame
@@ -118,6 +117,7 @@ data class GHealthPeripheral(
 class BleConnectionManager @Inject constructor(
     private val blePreferences: BlePreferences,
     private val logManager: LogManager,
+    private val recordingManager: com.ghealth.tools.core.storage.RecordingManager,
     private val scope: CoroutineScope,
     private val bleScanner: com.ghealth.tools.ble.scanner.BleScanner
 ) {
@@ -184,8 +184,9 @@ class BleConnectionManager @Inject constructor(
         _recordingStoppedEvents.tryEmit(Unit)
     }
 
+    // RPC decoders reset inside each decode(). Only ITLVC retains a cross-packet baseline.
     fun resetFrameDecoders() {
-        peripherals.values.forEach { it.executor?.resetFrameDecoder() }
+        peripherals.values.forEach { it.itlvcBridge?.client?.resetSampleBaseline() }
     }
 
     private val peripherals = ConcurrentHashMap<String, GHealthPeripheral>()
@@ -193,12 +194,7 @@ class BleConnectionManager @Inject constructor(
     private val suppressDisconnectErrorAddresses = Collections.synchronizedSet(mutableSetOf<String>())
     private val connectJobs = ConcurrentHashMap<String, Job>()
     /**
-     * GH3220 rawdataFrames collect Job 句柄（按地址）：断连收尾（[onDeviceDisconnected]）时随
-     * bridge detach 一并取消，避免重连后旧 collect 协程滞留（僵尸协程累积）。
-     */
-    private val gh3220CollectJobs = ConcurrentHashMap<String, Job>()
-    /**
-     * GH3220 0x0D 电池上报 collect Job 句柄（按地址）：断连收尾时随 rawdataFrames Job 一并取消。
+     * GH3220 0x0D 电池上报 collect Job 句柄（按地址）：断连收尾时取消。
      */
     private val gh3220BatteryJobs = ConcurrentHashMap<String, Job>()
     /**
@@ -527,6 +523,7 @@ class BleConnectionManager @Inject constructor(
             ((data[2].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
         }
 
+        recordingManager.updateCompareHr(address, heartRate)
         val index = getCompareDeviceIndex(address)
         if (index in 0..4) {
             _heartRateResults.value = _heartRateResults.value + (index to heartRate)
@@ -774,17 +771,6 @@ class BleConnectionManager @Inject constructor(
                                 peripherals.computeIfPresent(address) { _, existing ->
                                     existing.copy(itlvcBridge = bridge)
                                 }
-                                // rawdataFrames 是 replay=0 的 SharedFlow：必须先订阅再 attach，避免丢帧。
-                                // 只订阅 rawdataFrames 一个流（0x0B 包逐帧也转发到此流），不订阅
-                                // rawdataPackages，否则 0x0B 帧会重复上报到 ghFrameFlow（多通道展开留 Task 6）。
-                                // collect Job 句柄按地址保存供断连时取消；先取消同地址残留旧 Job 再登记新 Job。
-                                gh3220CollectJobs.remove(address)?.cancel()
-                                gh3220CollectJobs[address] = scope.launch {
-                                    bridge.client.rawdataFrames.collect { frame ->
-                                        onGh3220Frames(address, listOf(Gh3220FrameAdapter.toGhFuncFrame(frame)))
-                                    }
-                                }
-                                // 0x0D 电池上报：仅在无 GATT BAT 服务时驱动电量显示（BAT 服务优先）。
                                 gh3220BatteryJobs.remove(address)?.cancel()
                                 gh3220BatteryJobs[address] = scope.launch {
                                     bridge.client.currentBattery.collect { battery ->
@@ -793,7 +779,15 @@ class BleConnectionManager @Inject constructor(
                                         }
                                     }
                                 }
-                                bridge.attach(scope)
+                                bridge.attach(
+                                    scope,
+                                    onSample = { sample ->
+                                        if (peripherals[address]?.itlvcBridge === bridge) {
+                                            onGhFuncFrame(address, Gh3220FrameAdapter.toGhFuncFrame(sample), deviceType)
+                                        }
+                                    },
+                                    onRawError = { recordingManager.reportLoss(address) }
+                                )
                                 Timber.i("Subscribed GH3220 ITLVC bridge (mtu=$mtu) to notify characteristic $notifyUuidStr for $address")
                             } else {
                                 peripheral.observe(notifyChar)
@@ -1023,8 +1017,8 @@ class BleConnectionManager @Inject constructor(
             return null to deviceType
         }
         val executor: GHealthExecutor = when (deviceType) {
-            DeviceType.GH3300 -> Gh3300Executor()
-            else -> Gh3036Executor()
+            DeviceType.GH3300 -> Gh3300Executor { recordingManager.reportLoss(address) }
+            else -> Gh3036Executor { recordingManager.reportLoss(address) }
         }
         setupExecutor(executor, address, deviceType)
         return executor to deviceType
@@ -1043,43 +1037,22 @@ class BleConnectionManager @Inject constructor(
             }
         }
         executor.registerFrameCallback { frame ->
-            onGhFuncFrame(address, frame, deviceType)
+            if (peripherals[address]?.executor === executor) onGhFuncFrame(address, frame, deviceType)
         }
         scope.launch {
             executor.registerGHandler()
         }
     }
 
-    private fun onGh3220Frames(address: String, frames: List<GhFuncFrame>) {
-        frames.forEach { _ghFrameFlow.tryEmit(address to it) }
-    }
-
     private fun onGhFuncFrame(address: String, frame: GhFuncFrame, deviceType: DeviceType) {
-        val agcSuffix = if (deviceType == DeviceType.GH3036) {
-            val (packedAgc, packedLed) = AgcPhysicalCodec.encodeColumns(frame.agcInfo, frame.agcInfoHigh)
-            val physicals = (0 until maxOf(frame.agcInfo.size, frame.agcInfoHigh.size)).joinToString(",") { ch ->
-                val agcL = frame.agcInfo.getOrElse(ch) { 0 }
-                val agcH = frame.agcInfoHigh.getOrElse(ch) { 0 }
-                val p = AgcPhysicalCodec.decode(agcL, agcH)
-                val raw = String.format("0x%016X", ((agcH.toLong() and 0xFFFFFFFFL) shl 32) or (agcL.toLong() and 0xFFFFFFFFL))
-                "ch$ch{raw=$raw,g=${p.gain},bg=${p.bgCancelLevel},dc=${p.dcCancelLevel},code=${p.dcCancelCode}," +
-                    "fs=${p.ledDrvFs},drv0=${p.ledDrv0},drv1=${p.ledDrv1},sum=${p.ledCurrentSum}," +
-                    "ma0=${p.ledCurrentDrv0},ma1=${p.ledCurrentDrv1}}"
+        frame.funcId.toFunctionMode()?.let { mode ->
+            recordingManager.record(address, mode, deviceType.chipName) {
+                frame.recordingColumns(deviceType)
             }
-            ", agcInfoCh=${packedAgc.toUnsignedList()}, ledInfoCh=${packedLed.toUnsignedList()}, agcPhys=[$physicals]"
-        } else {
-            ""
         }
-        Timber.v(
-            "Parsed frame from $address chip=${deviceType.name}: func=${frame.funcId}, cnt=${frame.frameCnt}, ts=${frame.timestamp}, " +
-                "acc=${frame.gsData.toList()}, ipd=${frame.phyValue.toList()}, raw=${frame.rawdata.toList()}, " +
-                "agc=${frame.agcInfo.toUnsignedList()}, agcH=${frame.agcInfoHigh.toUnsignedList()}$agcSuffix"
-        )
+        Timber.v("Parsed frame from %s chip=%s func=%s cnt=%d", address, deviceType, frame.funcId, frame.frameCnt)
         _ghFrameFlow.tryEmit(address to frame)
     }
-
-    private fun IntArray.toUnsignedList(): String =
-        joinToString(prefix = "[", postfix = "]", separator = ", ") { Integer.toUnsignedString(it) }
 
     private fun emitConnectionError(address: String, error: ConnectionError) {
         scope.launch {
@@ -1171,16 +1144,16 @@ class BleConnectionManager @Inject constructor(
             return
         }
         val device = _devices.value[address]
+        recordingManager.disconnected(address)
         val newConnectInFlight = connectingPeripherals.containsKey(address)
         // 仅当 slot 仍是本次断连的 peripheral 时才移除，避免并发完成的新连接被误删。
         if (slot != null) {
             peripherals.remove(address, slot)
         }
-        // GH3220 桥生命周期收尾：取消 rawdataFrames collect Job 并 detach 会话
+        // GH3220 桥生命周期收尾：取消电池订阅并 detach 会话
         // （取消接收协程、sessionState → DISCONNECTED）。此处是三条断连路径的统一收尾点
         // （用户断连 onConfirmedDisconnected、远端断连 state 收集器、断连失败兜底 onDisconnectFailed）；
         // stale 早退已在上方拦截，不会误收尾新连接槽位。
-        gh3220CollectJobs.remove(address)?.cancel()
         gh3220BatteryJobs.remove(address)?.cancel()
         batterySourceSelector.remove(address)
         slot?.itlvcBridge?.detach()

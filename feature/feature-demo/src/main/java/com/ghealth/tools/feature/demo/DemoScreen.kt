@@ -99,6 +99,10 @@ private const val SPO2_MAX = 100f
 fun DemoScreen(viewModel: DemoViewModel = hiltViewModel()) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val warning by viewModel.recordingWarning.collectAsState()
+    LaunchedEffect(warning) {
+        warning?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
+    }
     val windowSizeClass = calculateWindowSizeClass(context as Activity)
     val isWide = windowSizeClass.shouldUseLandscapeLayout
 

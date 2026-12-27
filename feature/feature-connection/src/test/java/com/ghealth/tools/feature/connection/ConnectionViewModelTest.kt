@@ -170,6 +170,7 @@ class ConnectionViewModelTest {
 
         coVerify {
             recordingManagerMock.startSession(
+                beforeStart = connectionManager::resetFrameDecoders,
                 config = TestConfig(testerName = "tester", scenario = TestScenario.RESTING, testRound = 1),
                 chip = "gh3220",
                 masterDeviceName = "TestDevice",

@@ -592,7 +592,6 @@ class ConnectionViewModel @Inject constructor(
 
     fun confirmTestConfig(config: TestConfig) {
         connectionManager.setTestConfig(config)
-        connectionManager.resetFrameDecoders()
         val devices = connectionManager.devices.value
         val masterDevice = devices.values.find {
             it.role == DeviceRole.MASTER && it.state == ConnectionState.CONNECTED
@@ -607,14 +606,16 @@ class ConnectionViewModel @Inject constructor(
                 val userInfo = userPreferences.userInfo.first()
                 val sessionChip = masterDevice.deviceType?.chipName ?: _uiState.value.selectedChip
                 Timber.i("Test started: chip=$sessionChip (deviceType=${masterDevice.deviceType}, selected=${_uiState.value.selectedChip})")
+                val compares = connectionManager.connectedCompareDevicesInIndexOrder()
                 recordingManager.startSession(
+                    beforeStart = connectionManager::resetFrameDecoders,
                     config = config,
                     chip = sessionChip,
                     masterDeviceName = masterDevice.name ?: "Unknown",
                     masterDeviceAddress = masterDevice.address,
                     slaveDevices = slaveDevices.associate { it.address to (it.name ?: "Unknown") },
-                    compareDeviceNames = connectionManager.connectedCompareDevicesInIndexOrder().map { it.name ?: it.address },
-                    compareDeviceAddresses = connectionManager.connectedCompareDevicesInIndexOrder().map { it.address },
+                    compareDeviceNames = compares.map { it.name ?: it.address },
+                    compareDeviceAddresses = compares.map { it.address },
                     projectName = projectName,
                     projectId = projectId,
                     username = userInfo.username,
