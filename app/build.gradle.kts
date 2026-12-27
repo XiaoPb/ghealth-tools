@@ -29,8 +29,8 @@ android {
         applicationId = "com.ghealth.tools"
         minSdk = 24
         targetSdk = 35
-        versionCode = 807
-        versionName = "0.8.7"
+        versionCode = 808
+        versionName = "0.8.8"
     }
 
     signingConfigs {
