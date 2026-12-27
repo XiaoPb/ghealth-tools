@@ -16,7 +16,26 @@ class RawDataDecoder(private val config: SamplingConfig) {
     private var diff = DiffDecoder(config.channelCount)
     private var agcDiff = DiffDecoder(config.channelCount)
 
+    private data class Baseline(val function: Int, val mask: Int, val id: Int)
+    private var baseline: Baseline? = null
+    private var invalid = false
+    private var legacyId: Int? = null
+
+    /** A rejected packet may already have modified the differential state. */
+    @Synchronized
+    internal fun invalidate() {
+        legacyId = null
+        baseline = null
+        invalid = true
+        diff.reset()
+        agcDiff.reset()
+    }
+
+    @Synchronized
     fun reset() {
+        legacyId = null
+        baseline = null
+        invalid = false
         diff = DiffDecoder(config.channelCount)
         agcDiff = DiffDecoder(config.channelCount)
     }
@@ -30,7 +49,13 @@ class RawDataDecoder(private val config: SamplingConfig) {
         }
     }
 
-    fun decode08(payload: ByteArray): Result<List<Gh3220RawDataFrame>> {
+    @Synchronized
+    fun decode08(payload: ByteArray): Result<List<Gh3220RawDataFrame>> =
+        absoluteFrames(payload).onFailure { invalidate() }
+
+    private fun absoluteFrames(payload: ByteArray): Result<List<Gh3220RawDataFrame>> {
+        if (baseline != null) invalidate()
+        ensureChannelCount(config.channelCount)
         val frames = ArrayList<Gh3220RawDataFrame>()
         var pos = 0
         while (pos < payload.size) {
@@ -44,10 +69,12 @@ class RawDataDecoder(private val config: SamplingConfig) {
                 return Result.failure(ItlvcError.ParseError("0x08: package len overflow"))
             }
             while (pos < end) {
+                if (legacyId != ((u8(payload, pos) - 1) and 0xff)) agcDiff.reset()
                 val parsed = parseFrame08(dataType, payload, pos, end)
                     ?: return Result.failure(ItlvcError.ParseError("0x08: frame truncated"))
                 pos = parsed.first
                 frames.add(parsed.second)
+                legacyId = parsed.second.frameId
             }
         }
         return Result.success(frames)
@@ -56,12 +83,18 @@ class RawDataDecoder(private val config: SamplingConfig) {
     /** 0x09 压缩偶数包：payload = FrameData 序列，第 0 帧为绝对值。
      * 偶数包第 0 帧按文档 §3.7.7 解释为"绝对值"，以从 0 差分（类型 14 = 32bit 正差分）编码；
      * C 端 gh_zip.c 对偶数包首帧直接写 4B/通道原始绝对值（无 rawLen/tagFlag 前缀），真机未验证。 */
-    fun decode09(payload: ByteArray): Result<List<Gh3220RawDataFrame>> = decodeZipFrames(payload)
+    @Synchronized
+    fun decode09(payload: ByteArray): Result<List<Gh3220RawDataFrame>> {
+        invalidate()
+        return decodeZipFrames(payload, absoluteFirst = true).onFailure { invalidate() }
+    }
 
     /** 0x0A 压缩奇数包：payload = FrameData 序列，全部为差分值。
      * 偶数包第 0 帧按文档 §3.7.7 解释为"绝对值"，以从 0 差分（类型 14 = 32bit 正差分）编码；
      * C 端 gh_zip.c 对偶数包首帧直接写 4B/通道原始绝对值（无 rawLen/tagFlag 前缀），真机未验证。 */
-    fun decode0A(payload: ByteArray): Result<List<Gh3220RawDataFrame>> = decodeZipFrames(payload)
+    @Synchronized
+    fun decode0A(payload: ByteArray): Result<List<Gh3220RawDataFrame>> =
+        decodeZipFrames(payload, absoluteFirst = false).onFailure { invalidate() }
 
     /**
      * 0x0B 新结构包。包头 8B（设备端 gh_uprotocol.c `Gh2x2xPackPakcageHeader`，真机抓包已裁决）：
@@ -82,7 +115,12 @@ class RawDataDecoder(private val config: SamplingConfig) {
      *   gyro 存在性由 dataType bit4 控制（C 端 `uchGsGyroEnable = g_uchGyroEnable & uchGsEnable`，紧接 GS 之后）；
      *   cap/temp（bit5/bit6）暂未解析。
      */
-    fun decode0B(payload: ByteArray): Result<Gh3220RawDataPackage> {
+    @Synchronized
+    fun decode0B(payload: ByteArray): Result<Gh3220RawDataPackage> =
+        parsePackage(payload).onFailure { invalidate() }
+
+    private fun parsePackage(payload: ByteArray): Result<Gh3220RawDataPackage> {
+        if (legacyId != null) invalidate()
         if (payload.size < 8) {
             return Result.failure(ItlvcError.ParseError("0x0B: header truncated"))
         }
@@ -128,6 +166,19 @@ class RawDataDecoder(private val config: SamplingConfig) {
         var pos = 8
         var first = true
         while (pos < end) {
+            val id = u8(payload, pos)
+            val expected = Baseline(funcId, channelMask, (id - 1) and 0xff)
+            val delta = compressed && !(first && evenFirst)
+            if (delta && baseline != expected) {
+                // Standalone frame zero may encode absolute values as deltas from zero.
+                if (invalid || baseline != null || id != 0) {
+                    return Result.failure(ItlvcError.ParseError("0x0B: missing baseline before frame $id"))
+                }
+            }
+            if (!delta && baseline != expected) {
+                diff.reset()
+                agcDiff.reset()
+            }
             val parsed = when {
                 compressed && first && evenFirst ->
                     parseEvenFirstFrame(payload, pos, end, channelCount, funcId, dataType, gsEnabled, gyroEnabled, agcEnabled, ambEnabled, algoEnabled)
@@ -140,6 +191,11 @@ class RawDataDecoder(private val config: SamplingConfig) {
             } ?: return Result.failure(ItlvcError.ParseError("0x0B: frame truncated"))
             pos = parsed.first
             frames.add(parsed.second)
+            if (delta && parsed.second.results.any { it.tag == 2 && (it.value and 2) != 0 }) {
+                return Result.failure(ItlvcError.ParseError("0x0B: test restarted without absolute frame"))
+            }
+            baseline = if (multiFunction) null else Baseline(funcId, channelMask, id)
+            invalid = multiFunction
             first = false
         }
         if (end != payload.size) {
@@ -180,12 +236,19 @@ class RawDataDecoder(private val config: SamplingConfig) {
         return Result.success(Gh3220FifoReport(fifoId, payload.copyOfRange(5, 5 + len)))
     }
 
-    private fun decodeZipFrames(payload: ByteArray): Result<List<Gh3220RawDataFrame>> {
+    private fun decodeZipFrames(payload: ByteArray, absoluteFirst: Boolean): Result<List<Gh3220RawDataFrame>> {
+        if (baseline != null) invalidate()
+        ensureChannelCount(config.channelCount)
         val frames = ArrayList<Gh3220RawDataFrame>()
         var pos = 0
         while (pos < payload.size) {
+            val id = u8(payload, pos)
+            if (!(absoluteFirst && pos == 0) && legacyId != ((id - 1) and 0xff)) {
+                return Result.failure(ItlvcError.ParseError("0x09/0x0A: missing baseline before frame $id"))
+            }
             val parsed = parseZipFrame(payload, pos, payload.size)
                 ?: return Result.failure(ItlvcError.ParseError("0x09/0x0A: frame truncated"))
+            legacyId = id
             pos = parsed.first
             frames.add(parsed.second)
         }

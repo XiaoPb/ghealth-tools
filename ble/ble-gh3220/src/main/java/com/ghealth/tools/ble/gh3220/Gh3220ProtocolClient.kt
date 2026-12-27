@@ -69,21 +69,33 @@ class Gh3220ProtocolClient(
      * 注册为按 type 覆盖，重复调用不会产生双路由；断线重连（`session.attach(...)` 重建接收协程）
      * 或 `session.reset()` 后再次调用均可安全恢复路由。
      */
-    fun attach() {
+    fun attach(
+        onSample: (Gh3220RawDataFrame) -> Unit = {},
+        onRawError: () -> Unit = {}
+    ) {
         decoder.reset()
+        session.registerDropHandler {
+            decoder.invalidate()
+            onRawError()
+        }
+        fun deliver(sample: Gh3220RawDataFrame) {
+            onSample(sample)
+            _rawdataFrames.tryEmit(sample)
+        }
+        fun <T> Result<T>.checked(): T = onFailure { onRawError() }.getOrThrow()
         registerReportHandler(Gh3220Cmd.RAWDATA) { frame ->
-            decoder.decode08(frame.value).getOrThrow().forEach { _rawdataFrames.tryEmit(it) }
+            decoder.decode08(frame.value).checked().forEach(::deliver)
         }
         registerReportHandler(Gh3220Cmd.RAWDATA_ZIP_EVEN) { frame ->
-            decoder.decode09(frame.value).getOrThrow().forEach { _rawdataFrames.tryEmit(it) }
+            decoder.decode09(frame.value).checked().forEach(::deliver)
         }
         registerReportHandler(Gh3220Cmd.RAWDATA_ZIP_ODD) { frame ->
-            decoder.decode0A(frame.value).getOrThrow().forEach { _rawdataFrames.tryEmit(it) }
+            decoder.decode0A(frame.value).checked().forEach(::deliver)
         }
         registerReportHandler(Gh3220Cmd.RAWDATA_NEW) { frame ->
-            val pkg = decoder.decode0B(frame.value).getOrThrow()
+            val pkg = decoder.decode0B(frame.value).checked()
             _rawdataPackages.tryEmit(pkg)
-            pkg.frames.forEach { _rawdataFrames.tryEmit(it) }
+            pkg.frames.forEach(::deliver)
         }
         registerReportHandler(Gh3220Cmd.RAWDATA_FIFO) { frame ->
             _fifoReports.tryEmit(decoder.decode2A(frame.value).getOrThrow())
@@ -99,6 +111,8 @@ class Gh3220ProtocolClient(
         }
         eventAckHandler.attach()
     }
+
+    fun resetSampleBaseline() = decoder.invalidate()
 
     /** 注册上报处理器：统一捕获解码异常，CancellationException 原样上抛，其余进 [decodeErrors]。 */
     private fun registerReportHandler(cmd: Int, onFrame: (ItlvcFrame) -> Unit) {

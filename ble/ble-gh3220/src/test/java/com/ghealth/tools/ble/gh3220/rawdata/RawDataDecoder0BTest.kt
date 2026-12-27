@@ -20,6 +20,19 @@ class RawDataDecoder0BTest {
     }
 
     @Test
+    fun `lost absolute packet invalidates deltas until the next absolute sample`() {
+        val decoder = RawDataDecoder(SamplingConfig(channelCount = 1))
+        fun absolute(id: Int) = bytes(1, 0, 0, 0, 0, 1, 0, 5, id, 0, 0, 0, 70)
+        fun delta(id: Int, mask: Int = 1) = bytes(1, 0, 0, 0, 0, mask, 1, 4, id, 2, 0, 1)
+        decoder.decode0B(absolute(85)).getOrThrow()
+        assertTrue(decoder.decode0B(delta(2)).isFailure)
+        assertTrue(decoder.decode0B(delta(86)).isFailure)
+        decoder.decode0B(absolute(255)).getOrThrow()
+        assertContentEquals(intArrayOf(71), decoder.decode0B(delta(0)).getOrThrow().frames.single().rawdata)
+        assertTrue(decoder.decode0B(delta(1, mask = 2)).isFailure)
+    }
+
+    @Test
     fun `decode0B uncompressed single function parses header and frames`() {
         // dataType=0x0E（agc+amb+algo），chMask=0x00000003（通道 0、1），flag=0x00（未压缩/偶数/单功能）
         val frame0 = bytes(

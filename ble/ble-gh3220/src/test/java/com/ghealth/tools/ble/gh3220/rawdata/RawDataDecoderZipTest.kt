@@ -29,6 +29,16 @@ class RawDataDecoderZipTest {
     ): ByteArray = bytes(frameId, rawDiff.size + 1, 0) + rawDiff + bytes(agcDiff.size) + agcDiff + result
 
     @Test
+    fun `odd packets require a continuous baseline and even packets restart it`() {
+        fun sample(id: Int) = frame(id, bytes(0x01), bytes(0x00), bytes(0x00))
+        assertTrue(singleChannel.decode0A(sample(8)).isFailure)
+        singleChannel.decode09(sample(10)).getOrThrow()
+        assertTrue(singleChannel.decode0A(sample(12)).isFailure)
+        val restarted = singleChannel.decode09(sample(0)).getOrThrow()
+        assertContentEquals(intArrayOf(1), restarted.single().rawdata)
+    }
+
+    @Test
     fun `decode09 even packet first frame absolute`() {
         // rawdata ch0/ch1 绝对值（从 last=0 差分编码：类型 14 = 32bit 正差分）
         // 差分流连续 nibble 打包：ch0 E+0x2265B1F5、ch1 E+0xF4BEA973

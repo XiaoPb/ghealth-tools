@@ -59,11 +59,17 @@ class ReceiveStateMachine(private val layout: FrameLayout) {
     fun feed(data: ByteArray, now: Long): List<ItlvcFrame> {
         val frames = ArrayList<ItlvcFrame>()
         for (b in data) {
-            lastByteAt = now
-            processByte(b)?.let { frames.add(it) }
+            feedByte(b, now)?.let { frames.add(it) }
         }
         return frames
     }
+
+    internal fun feedByte(byte: Byte, now: Long): ItlvcFrame? {
+        lastByteAt = now
+        return processByte(byte)
+    }
+
+    internal val hasDrops: Boolean get() = drops.isNotEmpty()
 
     /** 取出自上次调用以来的丢弃原因（清空）。 */
     fun drainDropReasons(): List<DropReason> {

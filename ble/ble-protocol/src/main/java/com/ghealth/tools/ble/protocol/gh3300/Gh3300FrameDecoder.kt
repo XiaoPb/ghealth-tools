@@ -24,9 +24,16 @@ class Gh3300FrameDecoder {
                 val (newPos, rawFrame) = decodeSingleFrame(param, pos)
                 pos = newPos
                 frames.add(processDelta(rawFrame))
-            } catch (_: DecodeException) { break }
+            } catch (e: DecodeException) {
+                throw DecodeException("Invalid GH3300 frame at offset $pos: ${e.message}")
+            }
         }
         return frames
+    }
+
+    private fun checkedCount(count: Int, limit: Int): Int {
+        if (count !in 0..limit) throw DecodeException("Invalid array size $count (limit $limit)")
+        return count
     }
 
     private fun decodeSingleFrame(buf: ByteArray, start: Int): Pair<Int, RawFrame> {
@@ -39,32 +46,32 @@ class Gh3300FrameDecoder {
 
         if (raw.packHeader.rawdataEn) {
             val (sz, p) = readSigned(buf, pos); pos = p
-            val count = sz.coerceIn(0, MAX_CHANNELS_RAW_3300)
+            val count = checkedCount(sz, MAX_CHANNELS_RAW_3300)
             val (arr, p2) = readSignedArray(buf, pos, count); pos = p2
             raw.rawdata = arr
             if (debugLogEnabled) Timber.v("  rawdata: sz=$sz, values=${arr.take(3).toList()}...")
         }
         if (raw.packHeader.gsDataEn) {
             val (sz, p) = readSigned(buf, pos); pos = p
-            val (arr, p2) = readSignedArray(buf, pos, sz.coerceIn(0, MAX_GS_DATA_3300)); pos = p2
+            val (arr, p2) = readSignedArray(buf, pos, checkedCount(sz, MAX_GS_DATA_3300)); pos = p2
             raw.gsData = arr
             if (debugLogEnabled) Timber.v("  gsData: sz=$sz, values=${arr.toList()}")
         }
         if (raw.packHeader.flagsEn) {
             val (sz, p) = readSigned(buf, pos); pos = p
-            val (arr, p2) = readSignedArray(buf, pos, sz.coerceIn(0, MAX_FLAG_DATA_3300)); pos = p2
+            val (arr, p2) = readSignedArray(buf, pos, checkedCount(sz, MAX_FLAG_DATA_3300)); pos = p2
             raw.flags = arr
             if (debugLogEnabled) Timber.v("  flags: sz=$sz")
         }
         if (raw.packHeader.algDataEn) {
             val (sz, p) = readSigned(buf, pos); pos = p
-            val (arr, p2) = readSignedArray(buf, pos, sz.coerceIn(0, MAX_ALGO_DATA_3300)); pos = p2
+            val (arr, p2) = readSignedArray(buf, pos, checkedCount(sz, MAX_ALGO_DATA_3300)); pos = p2
             raw.algoData = arr
             if (debugLogEnabled) Timber.v("  algoData: sz=$sz, values=${arr.toList()}")
         }
         if (raw.packHeader.agcInfoEn) {
             val (sz, p) = readSigned(buf, pos); pos = p
-            val (arr, p2) = readSignedArray(buf, pos, sz.coerceIn(0, MAX_CHANNELS_RAW_3300)); pos = p2
+            val (arr, p2) = readSignedArray(buf, pos, checkedCount(sz, MAX_CHANNELS_RAW_3300)); pos = p2
             raw.agcInfo = arr
             if (debugLogEnabled) Timber.v("  agcInfo: sz=$sz")
         }
@@ -84,6 +91,8 @@ class Gh3300FrameDecoder {
     private fun processDelta(raw: RawFrame): GhFuncFrame {
         val frame = GhFuncFrame()
         frame.frameCnt = raw.frameId
+        frame.hasFrameId = raw.packHeader.frameIdEn
+        frame.timestamp = System.currentTimeMillis()
 
         val gh3300FuncId = Gh3300FuncId.from(raw.functionId)
         frame.funcId = mapToCommonFuncId(gh3300FuncId)

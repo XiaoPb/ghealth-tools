@@ -28,12 +28,29 @@ class Gh3220ProtocolClientTest {
         codec.encode(ItlvcFrame(bytes(type), value))
 
     @Test
+    fun `corrupt frame invalidates baseline before next frame in same notification`() = runTest {
+        val session = ItlvcSession(codec, ItlvcConfig())
+        val client = Gh3220ProtocolClient(session)
+        val events = mutableListOf<String>()
+        client.attach(
+            onSample = { events.add("frame ${it.frameId}") },
+            onRawError = { events.add("loss") }
+        )
+        fun absolute(id: Int) = responseFrame(0x0B, bytes(1, 0, 0, 0, 0, 1, 0, 5, id, 0, 0, 0, 70))
+        val bad = absolute(10).apply { this[lastIndex] = (last() + 1).toByte() }
+        val delta = responseFrame(0x0B, bytes(1, 0, 0, 0, 0, 1, 1, 4, 10, 2, 0, 1))
+        session.onReceive(absolute(9) + bad + delta + absolute(11))
+        assertEquals(listOf("frame 9", "loss", "loss", "frame 11"), events)
+    }
+
+    @Test
     fun `rawdata reports are decoded and routed to flows`() = runTest {
         val transport = InMemoryTransport()
         val session = ItlvcSession(codec, ItlvcConfig())
         session.attach(transport, this)
         val client = Gh3220ProtocolClient(session)
-        client.attach()
+        val samples = mutableListOf<Gh3220RawDataFrame>()
+        client.attach(onSample = { samples.add(it) })
 
         val frames = mutableListOf<Gh3220RawDataFrame>()
         val collect = launch {
@@ -48,6 +65,7 @@ class Gh3220ProtocolClientTest {
         collect.cancel()
 
         assertEquals(1, frames.size)
+        assertEquals(frames, samples)
         assertContentEquals(intArrayOf(0x01020304), frames[0].rawdata)
         session.detach()
     }

@@ -68,6 +68,18 @@ class FrameParserTest {
     }
 
     @Test
+    fun `short length reports an error and does not swallow the next valid frame`() {
+        val invalid = byteArrayOf(0xAA.toByte(), 0x11, 1, 0x80.toByte(), 0x47)
+        val payload = byteArrayOf(0x12, 0x34)
+        val errors = parser.process(invalid)
+        val recovered = parser.process(builder.build(key = "G", param = payload))
+
+        assertEquals(1, recovered.size)
+        assertArrayEquals(payload, recovered.single().getOrThrow().param)
+        assertTrue(errors.any { it.isFailure })
+    }
+
+    @Test
     fun `CRC mismatch returns error`() {
         val frame = builder.build(key = "G", param = byteArrayOf(0x01))
         frame[frame.size - 1] = (frame[frame.size - 1] + 1).toByte()

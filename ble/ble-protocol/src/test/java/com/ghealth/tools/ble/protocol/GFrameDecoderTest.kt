@@ -15,6 +15,13 @@ class GFrameDecoderTest {
     }
 
     @Test
+    fun `a counter discontinuity inside a batch invalidates held algorithm fields`() {
+        val first = buildGFrameData(packHeaderBits = 1 shl 4, algoData = intArrayOf(86), frameId = 82)
+        val restart = buildGFrameData(packHeaderBits = 0, frameId = 2)
+        assertArrayEquals(intArrayOf(), decoder.decode(first + restart).last().algoData)
+    }
+
+    @Test
     fun `varint decode single byte`() {
         val buf = byteArrayOf(0x05)
         val (value, pos) = Gh3036FrameDecoder.readVarint(buf, 0)

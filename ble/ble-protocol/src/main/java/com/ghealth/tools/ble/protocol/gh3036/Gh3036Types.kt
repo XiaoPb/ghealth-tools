@@ -57,14 +57,15 @@ data class GhFuncFrame(
     var algoData: IntArray = IntArray(0),
     var agcInfo: IntArray = IntArray(0),
     var agcInfoHigh: IntArray = IntArray(0),
-    var slotCfg: Int = 0
+    var slotCfg: Int = 0,
+    var hasFrameId: Boolean = true
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (javaClass != other?.javaClass) return false
         other as GhFuncFrame
         if (funcId != other.funcId) return false
-        if (frameCnt != other.frameCnt) return false
+        if (hasFrameId != other.hasFrameId || frameCnt != other.frameCnt) return false
         if (timestamp != other.timestamp) return false
         if (!rawdata.contentEquals(other.rawdata)) return false
         if (!phyValue.contentEquals(other.phyValue)) return false
@@ -80,6 +81,7 @@ data class GhFuncFrame(
 
     override fun hashCode(): Int {
         var result = funcId.hashCode()
+        result = 31 * result + hasFrameId.hashCode()
         result = 31 * result + frameCnt
         result = 31 * result + timestamp.hashCode()
         result = 31 * result + rawdata.contentHashCode()

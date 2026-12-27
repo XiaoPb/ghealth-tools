@@ -51,8 +51,21 @@ class FrameParser {
     private fun processByte(byte: Byte): Result<ParseResult?> {
         return when (state) {
             ParseState.FrameHeader -> { processFrameHeader(byte); Result.success(null) }
-            ParseState.CheckLength -> { frameLen = byte.toInt() and 0xFF; state = ParseState.CheckTypeKey; Result.success(null) }
-            ParseState.CheckTypeKey -> { typeKey = TypeKey(byte); crc = byte; frameLen--; keyExpectedLen = if (typeKey.isArray) 0 else 1; state = ParseState.CheckKey; Result.success(null) }
+            ParseState.CheckLength -> {
+                frameLen = byte.toInt() and 0xFF
+                if (frameLen < 2) return Result.failure(ProtocolError.FormatError)
+                state = ParseState.CheckTypeKey
+                Result.success(null)
+            }
+            ParseState.CheckTypeKey -> {
+                typeKey = TypeKey(byte)
+                crc = byte
+                frameLen--
+                val minKeyBytes = if (typeKey.isArray) 2 else 1
+                if (frameLen < minKeyBytes + indexBytes()) return Result.failure(ProtocolError.FormatError)
+                state = ParseState.CheckKey
+                Result.success(null)
+            }
             ParseState.CheckKey -> processKey(byte)
             ParseState.CheckIndex -> processIndex(byte)
             ParseState.CheckParam -> processParam(byte)
@@ -70,12 +83,17 @@ class FrameParser {
         }
     }
 
+    private fun indexBytes(): Int =
+        (if (typeKey.isSecure) 1 else 0) + (if (typeKey.isFin) 0 else 1)
+
     private fun processKey(byte: Byte): Result<ParseResult?> {
         crc = (crc + byte).toByte(); frameLen--
         if (typeKey.isArray) {
             if (keyData.isEmpty()) {
                 if ((byte.toInt() and 0xFF) > MAX_KEY_SIZE - 1) return Result.failure(ProtocolError.KeyOverMaxSize)
-                keyExpectedLen = byte.toInt() and 0xFF; keyData.add(byte)
+                keyExpectedLen = byte.toInt() and 0xFF
+                if (keyExpectedLen !in 1..(frameLen - indexBytes())) return Result.failure(ProtocolError.FormatError)
+                keyData.add(byte)
             } else {
                 keyData.add(byte)
                 if (keyData.size > keyExpectedLen) transitionAfterKey()

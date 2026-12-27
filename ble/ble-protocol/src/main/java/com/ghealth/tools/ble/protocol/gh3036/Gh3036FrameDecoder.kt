@@ -37,6 +37,14 @@ class Gh3036FrameDecoder : ChipFrameDecoder<GhFuncFrame> {
             try {
                 val (newPos, rawFrame) = decodeSingleFrame(param, pos)
                 pos = newPos
+                val prior = frames.lastOrNull()
+                if (prior != null && (rawFrame.frameId != prior.frameCnt + 1 ||
+                        prior.funcId != GhFuncId.from(rawFrame.functionId))) {
+                    // An omitted absolute field cannot inherit across a discontinuity.
+                    lastFlagDataBits = 0
+                    lastAlgoDataSize = 0
+                    lastAgcSize = 0
+                }
                 frames.add(processDelta(rawFrame))
             } catch (e: DecodeException) {
                 throw DecodeException("Failed to decode G frame at offset $frameStart: ${e.message}", e)

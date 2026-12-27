@@ -76,17 +76,30 @@ class ItlvcSession(
         detach()
         rx.reset()
         reportHandlers.clear()
+        onDropped = null
     }
 
-    /** 接收入口：由传输层 Notify 回调/接收协程驱动。 */
+    private var onDropped: (() -> Unit)? = null
+
+    fun registerDropHandler(handler: () -> Unit) {
+        onDropped = handler
+    }
+
+    /** Deliver each loss before the next frame, even when both share a notification. */
     suspend fun onReceive(data: ByteArray) {
         val now = clock.now()
-        rx.checkTimeout(now, config.frameTimeoutMs)
-        for (reason in rx.drainDropReasons()) {
-            _events.emit(ItlvcEvent.FrameDropped(reason.toError()))
+        if (rx.checkTimeout(now, config.frameTimeoutMs)) reportDrops()
+        for (byte in data) {
+            val frame = rx.feedByte(byte, now)
+            if (rx.hasDrops) reportDrops()
+            if (frame != null) handleFrame(frame)
         }
-        for (frame in rx.feed(data, now)) {
-            handleFrame(frame)
+    }
+
+    private suspend fun reportDrops() {
+        for (reason in rx.drainDropReasons()) {
+            onDropped?.invoke()
+            _events.emit(ItlvcEvent.FrameDropped(reason.toError()))
         }
     }
 

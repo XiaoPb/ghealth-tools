@@ -35,7 +35,8 @@ class InvokeContext(val topic: String) {
 }
 
 class RpcCore(
-    private val config: RpcConfig = RpcConfig()
+    private val config: RpcConfig = RpcConfig(),
+    private val onFrameError: () -> Unit = {}
 ) {
     private val frameParser = FrameParser()
     private val frameBuilder = FrameBuilder()
@@ -59,6 +60,8 @@ class RpcCore(
             results.forEach { result ->
                 if (result.isSuccess) {
                     handleParseResult(result.getOrThrow())
+                } else {
+                    onFrameError()
                 }
             }
 

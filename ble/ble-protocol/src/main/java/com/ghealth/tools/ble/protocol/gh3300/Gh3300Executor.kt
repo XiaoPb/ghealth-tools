@@ -10,9 +10,10 @@ import com.ghealth.tools.ble.protocol.rpccore.unpackU8Array
 import timber.log.Timber
 
 class Gh3300Executor(
-    config: RpcConfig = RpcConfig()
+    config: RpcConfig = RpcConfig(),
+    private val onFrameError: () -> Unit = {}
 ) : GHealthExecutor {
-    private val core = RpcCore(config)
+    private val core = RpcCore(config, onFrameError)
     private val frameDecoder = Gh3300FrameDecoder()
     private var frameCallback: ((GhFuncFrame) -> Unit)? = null
 
@@ -41,6 +42,7 @@ class Gh3300Executor(
                 frameCallback?.invoke(frame)
             }
         } catch (e: Exception) {
+            onFrameError()
             Timber.e(e, "GH3300 handleGData error")
         }
     }
